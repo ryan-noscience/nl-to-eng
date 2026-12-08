@@ -103,10 +103,216 @@
     return Array.isArray(word.nl) ? word.nl : [word.nl];
   }
 
+  // ---- Spaced repetition (Leitner boxes, saved in this browser) ----
+  // Each word sits in a box. Right answer → next box, wrong → back to box 1.
+  // A word in box N is due again after INTERVALS[N] days.
+  const SRS_KEY = "vocabQuizSRS";
+  const SRS_SETTINGS_KEY = "vocabQuizSRSSettings";
+  const SESSION_SIZE = 20;
+  const MAX_BOX = 6;
+  const INTERVALS = [0, 1, 3, 7, 14, 30, 60]; // days, indexed by box
+  const MASTERED_BOX = 5;
+
+  function todayStr(offsetDays) {
+    const d = new Date();
+    d.setDate(d.getDate() + (offsetDays || 0));
+    const pad = (n) => String(n).padStart(2, "0");
+    return d.getFullYear() + "-" + pad(d.getMonth() + 1) + "-" + pad(d.getDate());
+  }
+
+  function loadJSON(key, fallback) {
+    try {
+      return JSON.parse(localStorage.getItem(key)) || fallback;
+    } catch (e) {
+      return fallback;
+    }
+  }
+  function saveJSON(key, value) {
+    try {
+      localStorage.setItem(key, JSON.stringify(value));
+    } catch (e) {
+      /* storage unavailable */
+    }
+  }
+
+  function srsSettings() {
+    return Object.assign({ course: true, themes: true }, loadJSON(SRS_SETTINGS_KEY, {}));
+  }
+
+  // Every word from the chosen groups, one entry per unique pack+prompt
+  function reviewPool() {
+    const settings = srsSettings();
+    const pool = new Map();
+    ["course", "themes"].forEach((g) => {
+      if (!settings[g]) return;
+      GROUPS[g].packs().forEach((pack) => {
+        pack.words.forEach((w) => {
+          const key = pack.id + "|" + w.en;
+          if (!pool.has(key)) pool.set(key, Object.assign({}, w, { _key: key, _pack: pack.name }));
+        });
+      });
+    });
+    return Array.from(pool.values());
+  }
+
+  function reviewStats() {
+    const srs = loadJSON(SRS_KEY, {});
+    const today = todayStr();
+    const s = { due: [], fresh: [], learning: 0, mastered: 0, nextDue: null, total: 0 };
+    reviewPool().forEach((w) => {
+      s.total++;
+      const rec = srs[w._key];
+      if (!rec) return s.fresh.push(w);
+      if (rec.box >= MASTERED_BOX) s.mastered++;
+      else s.learning++;
+      if (rec.due <= today) s.due.push(w);
+      else if (!s.nextDue || rec.due < s.nextDue) s.nextDue = rec.due;
+    });
+    return s;
+  }
+
+  // Up to 20 random due words, topped up with random new words
+  function buildReviewSession() {
+    const s = reviewStats();
+    const picked = shuffle(s.due).slice(0, SESSION_SIZE);
+    if (picked.length < SESSION_SIZE) {
+      picked.push(...shuffle(s.fresh).slice(0, SESSION_SIZE - picked.length));
+    }
+    return shuffle(picked);
+  }
+
+  function recordReview(word, correct) {
+    if (!word._key) return;
+    const srs = loadJSON(SRS_KEY, {});
+    const rec = srs[word._key] || { box: 0, right: 0, wrong: 0 };
+    if (correct) {
+      // A new word known straight away skips a box
+      rec.box = Math.min(MAX_BOX, rec.box === 0 ? 2 : rec.box + 1);
+      rec.right++;
+      rec.due = todayStr(INTERVALS[rec.box]);
+    } else {
+      rec.box = 1;
+      rec.wrong++;
+      rec.due = todayStr(0); // comes back in the next session
+    }
+    rec.last = todayStr();
+    srs[word._key] = rec;
+    saveJSON(SRS_KEY, srs);
+  }
+
+  function formatDate(str) {
+    const [y, m, d] = str.split("-").map(Number);
+    return new Date(y, m - 1, d).toLocaleDateString("en-GB", { weekday: "long", day: "numeric", month: "long" });
+  }
+
+  function renderReview() {
+    packList.innerHTML = "";
+    const s = reviewStats();
+    const settings = srsSettings();
+    const panel = document.createElement("div");
+    panel.className = "card review-panel";
+
+    const stats = document.createElement("div");
+    stats.className = "review-stats";
+    [
+      ["Due now", s.due.length, "due"],
+      ["New", s.fresh.length, "new"],
+      ["Learning", s.learning, "learning"],
+      ["Mastered", s.mastered, "mastered"],
+    ].forEach(([label, n, cls]) => {
+      const box = document.createElement("div");
+      box.className = "stat stat-" + cls;
+      const num = document.createElement("span");
+      num.className = "stat-num";
+      num.textContent = n;
+      const lab = document.createElement("span");
+      lab.className = "stat-label";
+      lab.textContent = label;
+      box.append(num, lab);
+      stats.appendChild(box);
+    });
+    panel.appendChild(stats);
+
+    const dueN = Math.min(s.due.length, SESSION_SIZE);
+    const newN = Math.min(s.fresh.length, SESSION_SIZE - dueN);
+    const info = document.createElement("p");
+    info.className = "review-info";
+    const startBtn = document.createElement("button");
+    startBtn.type = "button";
+    startBtn.id = "review-start";
+    startBtn.className = "btn primary review-start";
+
+    if (dueN + newN === 0) {
+      info.textContent = s.total
+        ? "All caught up! " + (s.nextDue ? "Next words are due on " + formatDate(s.nextDue) + "." : "")
+        : "Choose at least one group of packs below.";
+      startBtn.textContent = "Nothing to review";
+      startBtn.disabled = true;
+    } else {
+      const parts = [];
+      if (dueN) parts.push(dueN + " due");
+      if (newN) parts.push(newN + " new");
+      info.textContent = "Next session: " + parts.join(" + ") + " (" + (dueN + newN) + " words, picked at random).";
+      startBtn.textContent = "Start review →";
+      startBtn.addEventListener("click", startReview);
+    }
+    panel.append(info, startBtn);
+
+    const opts = document.createElement("div");
+    opts.className = "review-options";
+    const optLabel = document.createElement("span");
+    optLabel.textContent = "Include words from:";
+    opts.appendChild(optLabel);
+    [["course", "Course packs"], ["themes", "Themes"]].forEach(([key, label]) => {
+      const l = document.createElement("label");
+      const cb = document.createElement("input");
+      cb.type = "checkbox";
+      cb.checked = settings[key];
+      cb.addEventListener("change", () => {
+        const st = srsSettings();
+        st[key] = cb.checked;
+        saveJSON(SRS_SETTINGS_KEY, st);
+        renderReview();
+      });
+      l.append(cb, " " + label);
+      opts.appendChild(l);
+    });
+    panel.appendChild(opts);
+
+    const how = document.createElement("p");
+    how.className = "review-how";
+    how.textContent =
+      "Right answers come back after 1, 3, 7, 14, 30 and then 60 days. " +
+      "Wrong answers start again and come back in your next session. " +
+      "Words are mastered once they reach the 30-day step.";
+    panel.appendChild(how);
+
+    const reset = document.createElement("button");
+    reset.type = "button";
+    reset.className = "link-btn review-reset";
+    reset.textContent = "Reset review progress";
+    reset.addEventListener("click", () => {
+      if (confirm("Reset all review progress? Pack traffic lights are not affected.")) {
+        try { localStorage.removeItem(SRS_KEY); } catch (e) { /* ignore */ }
+        renderReview();
+      }
+    });
+    panel.appendChild(reset);
+
+    packList.appendChild(panel);
+  }
+
+  function startReview() {
+    const words = buildReviewSession();
+    if (!words.length) return;
+    startQuiz({ id: "__review", name: "Review", review: true, words }, true);
+  }
+
   // ---- Groups (pages) ----
   const GROUPS = {
     course: { packs: () => (typeof PACKS !== "undefined" ? PACKS : []), file: "packs.js" },
     themes: { packs: () => (typeof THEME_PACKS !== "undefined" ? THEME_PACKS : []), file: "themes.js" },
+    review: { packs: () => [], file: "" },
   };
   let currentGroup = "course";
 
@@ -129,6 +335,8 @@
 
   // ---- Home ----
   function renderHome() {
+    packList.classList.toggle("review-mode", currentGroup === "review");
+    if (currentGroup === "review") return renderReview();
     packList.innerHTML = "";
     const packs = GROUPS[currentGroup].packs();
     if (!packs.length) {
@@ -245,9 +453,9 @@
   }
 
   // ---- Quiz ----
-  function startQuiz(pack) {
+  function startQuiz(pack, keepOrder) {
     currentPack = pack;
-    queue = shuffle(pack.words);
+    queue = keepOrder ? pack.words.slice() : shuffle(pack.words);
     index = 0;
     results = [];
     packTitle.textContent = pack.name;
@@ -259,6 +467,8 @@
     const word = queue[index];
     answered = false;
     englishWord.textContent = word.en;
+    $("word-source").hidden = !word._pack;
+    $("word-source").textContent = word._pack ? "from " + word._pack : "";
     progressText.textContent = index + 1 + " / " + queue.length;
     progressFill.style.width = (index / queue.length) * 100 + "%";
 
@@ -281,6 +491,7 @@
     const isCorrect = accepted.some((a) => normalize(a) === normalize(given));
 
     results.push({ word, given, correct: isCorrect });
+    if (currentPack.review) recordReview(word, isCorrect);
 
     input.disabled = true;
     submitBtn.hidden = true;
@@ -334,7 +545,9 @@
     const correct = results.filter((r) => r.correct).length;
     const pct = total ? Math.round((correct / total) * 100) : 0;
 
-    saveScore(currentPack.id, correct, total);
+    if (!currentPack.review) saveScore(currentPack.id, correct, total);
+    $("retry-btn").textContent = currentPack.review ? "Next session" : "Try again";
+    $("home-btn").textContent = currentPack.review ? "Back to review" : "Back to packs";
     $("results-pack").textContent = currentPack.name;
     $("score").textContent = correct + " / " + total;
 
@@ -352,6 +565,12 @@
       const li = document.createElement("li");
       const en = document.createElement("span");
       en.textContent = r.word.en;
+      if (r.word._pack) {
+        const src = document.createElement("small");
+        src.className = "missed-src";
+        src.textContent = r.word._pack;
+        en.appendChild(src);
+      }
       const nl = document.createElement("span");
       nl.className = "nl";
       nl.textContent = answersFor(r.word)[0];
@@ -374,7 +593,9 @@
     if (index === 0 && !answered) return showScreen("home");
     if (confirm("Leave this quiz? Your progress will be lost.")) showScreen("home");
   });
-  $("retry-btn").addEventListener("click", () => startQuiz(currentPack));
+  $("retry-btn").addEventListener("click", () =>
+    currentPack.review ? startReview() : startQuiz(currentPack)
+  );
   $("list-back-btn").addEventListener("click", () => showScreen("home"));
   $("list-test-btn").addEventListener("click", () => startQuiz(currentPack));
   $("home-btn").addEventListener("click", () => showScreen("home"));
